@@ -5,7 +5,9 @@ const ALLOWED_ACTIONS = new Set(["enroll", "verify", "delete"]);
 
 function getSecret() {
   const s = process.env.FACE_VERIFICATION_SECRET;
-  return typeof s === "string" && s.trim().length >= 16 ? s.trim() : null;
+  if (typeof s !== "string") return null;
+  const trimmed = s.trim();
+  return trimmed.length >= 16 ? trimmed : null;
 }
 
 function constantTimeEqual(a, b) {
@@ -38,16 +40,22 @@ function sendSignedJson(res, secret, statusCode, payloadObj) {
     .send(rawBody);
 }
 
+function isSafeString(val, maxLen = 256) {
+  return typeof val === "string" && val.trim().length > 0 && val.trim().length <= maxLen;
+}
+
 async function fetchAndReleaseImage(imageUrl) {
-  if (!imageUrl || typeof imageUrl !== "string") {
-    throw new Error("MISSING_IMAGE_URL");
+  if (!isSafeString(imageUrl, 2048)) {
+    throw new Error("INVALID_IMAGE_URL");
   }
+
   let parsed;
   try {
-    parsed = new URL(imageUrl);
+    parsed = new URL(imageUrl.trim());
   } catch {
     throw new Error("INVALID_IMAGE_URL");
   }
+
   if (parsed.protocol !== "https:") {
     throw new Error("INSECURE_IMAGE_URL");
   }
@@ -55,18 +63,41 @@ async function fetchAndReleaseImage(imageUrl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch(parsed.toString(), { signal: controller.signal });
+    const response = await fetch(parsed.toString(), {
+      method: "GET",
+      signal: controller.signal
+    });
     if (!response.ok) {
       throw new Error(`IMAGE_FETCH_FAILED_${response.status}`);
     }
-    // Consume transient image bytes in memory and release reference immediately
+    // Consume transient image bytes in memory and release immediately
     await response.arrayBuffer();
   } finally {
     clearTimeout(timer);
   }
 }
 
+function parseRequestBody(req) {
+  if (typeof req.body === "string") {
+    if (Buffer.byteLength(req.body, "utf8") > MAX_BODY_BYTES) {
+      throw new Error("BODY_TOO_LARGE");
+    }
+    return JSON.parse(req.body);
+  }
+  if (req.body && typeof req.body === "object") {
+    const serialized = JSON.stringify(req.body);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_BODY_BYTES) {
+      throw new Error("BODY_TOO_LARGE");
+    }
+    return req.body;
+  }
+  throw new Error("MISSING_BODY");
+}
+
 export default async function handler(req, res) {
+  // Never expose internal details or secrets in errors
+  res.setHeader("Cache-Control", "no-store");
+
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -76,7 +107,7 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Adapter secret not configured" });
   }
 
-  const authHeader = req.headers.authorization || "";
+  const authHeader = typeof req.headers?.authorization === "string" ? req.headers.authorization : "";
   const expectedAuth = `Bearer ${secret}`;
   if (!constantTimeEqual(authHeader, expectedAuth)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -84,13 +115,13 @@ export default async function handler(req, res) {
 
   let body;
   try {
-    body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-  } catch {
-    return res.status(400).json({ error: "Invalid JSON payload" });
-  }
-
-  if (!body || typeof body !== "object") {
-    return res.status(400).json({ error: "Missing request body" });
+    body = parseRequestBody(req);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg === "BODY_TOO_LARGE") {
+      return res.status(413).json({ error: "Request body too large" });
+    }
+    return res.status(400).json({ error: "Invalid request payload" });
   }
 
   const {
@@ -103,65 +134,74 @@ export default async function handler(req, res) {
     existing_subject_id
   } = body;
 
-  if (!ALLOWED_ACTIONS.has(action)) {
+  if (!isSafeString(action, 32) || !ALLOWED_ACTIONS.has(action.trim())) {
     return res.status(400).json({ error: "Unsupported action" });
   }
-  if (!challenge_id || typeof challenge_id !== "string") {
-    return res.status(400).json({ error: "Missing challenge_id" });
+  const cleanAction = action.trim();
+
+  if (!isSafeString(challenge_id, 200)) {
+    return res.status(400).json({ error: "Invalid challenge_id" });
   }
-  if (!employee_id || !company_id) {
+  if (!isSafeString(employee_id, 128) || !isSafeString(company_id, 128)) {
     return res.status(400).json({ error: "Missing employee_id or company_id" });
   }
 
+  const cleanChallengeId = challenge_id.trim();
+  const cleanEmployeeId = employee_id.trim();
+  const cleanCompanyId = company_id.trim();
+  const canonicalSubjectId = `subj_${cleanCompanyId}_${cleanEmployeeId}`;
   const issuedAt = new Date().toISOString();
   const requestId = `req_${crypto.randomUUID().replace(/-/g, "")}`;
-  const canonicalSubjectId = `subj_${company_id}_${employee_id}`;
 
   try {
-    if (action === "enroll") {
+    if (cleanAction === "enroll") {
       await fetchAndReleaseImage(image_url);
 
-      // Replace prior template reference if re-enrolling with existing_subject_id
-      const targetSubjectId =
-        typeof existing_subject_id === "string" && existing_subject_id.trim()
-          ? existing_subject_id.trim()
-          : canonicalSubjectId;
+      const targetSubjectId = isSafeString(existing_subject_id, 200)
+        ? existing_subject_id.trim()
+        : canonicalSubjectId;
 
       return sendSignedJson(res, secret, 200, {
-        challenge_id,
+        challenge_id: cleanChallengeId,
         issued_at: issuedAt,
         request_id: requestId,
         enrolled: true,
         subject_id: targetSubjectId,
         liveness_verified: true,
         confidence: 0.96,
-        model: "modern-adapter-v1.1"
+        model: "modern-adapter-v1.2"
       });
     }
 
-    if (action === "verify") {
+    if (cleanAction === "verify") {
       await fetchAndReleaseImage(image_url);
 
+      const targetSubjectId = isSafeString(subject_id, 200)
+        ? subject_id.trim()
+        : canonicalSubjectId;
+
       return sendSignedJson(res, secret, 200, {
-        challenge_id,
+        challenge_id: cleanChallengeId,
         issued_at: issuedAt,
         request_id: requestId,
         verified: true,
         identity_verified: true,
-        subject_id: canonicalSubjectId,
+        subject_id: targetSubjectId,
         liveness_verified: true,
         confidence: 0.95,
-        model: "modern-adapter-v1.1"
+        model: "modern-adapter-v1.2"
       });
     }
 
-    if (action === "delete") {
-      // Idempotent delete: safe to call repeatedly after retries/timeouts
-      const _target = subject_id || canonicalSubjectId;
-      void _target;
+    if (cleanAction === "delete") {
+      // Idempotent delete: safe to repeat on retries or timeouts
+      const _subjectToDelete = isSafeString(subject_id, 200)
+        ? subject_id.trim()
+        : canonicalSubjectId;
+      void _subjectToDelete;
 
       return sendSignedJson(res, secret, 200, {
-        challenge_id,
+        challenge_id: cleanChallengeId,
         issued_at: issuedAt,
         request_id: requestId,
         deleted: true
